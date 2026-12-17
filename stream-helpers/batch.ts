@@ -1,39 +1,10 @@
-/*!
- * Adapted from effectiony's `src/batch.ts` at revision
- * d29fe223f5d6e22d7b495e1cefa14f51df9442ae:
- * https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/batch.ts
- *
- * The MIT License (MIT)
- *
- * Copyright (c) 2026 Ivan Kozik
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- */
 import { timebox } from "@effectionx/timebox";
 import {
   type Operation,
-  type Scope,
   type Stream,
-  type Subscription,
-  type Task,
-  resource,
+  ensure,
   useScope,
+  withResolvers,
 } from "effection";
 
 type RequireAtLeastOne<T, Keys extends keyof T = keyof T> = Pick<
@@ -90,7 +61,9 @@ interface Pulled<T> {
  *   following `next()` call. Items already collected into the halted call's
  *   partial batch are lost.
  * - When the subscribing scope exits, the in-flight source pull is halted and
- *   any item read ahead but not yet delivered in a batch is lost.
+ *   any item read ahead but not yet delivered in a batch is lost. A `next()`
+ *   call waiting on that pull does not fail; it stays suspended until its own
+ *   scope halts it. A `next()` call made after the scope exited throws.
  * - If the source throws during a pull, including a read-ahead pull that no
  *   `next()` call is waiting on, the error fails the subscribing scope and
  *   halts its other child tasks.
@@ -134,26 +107,36 @@ export function batch(
   return <T>(stream: Stream<T, never>): Stream<Readonly<T[]>, never> => ({
     *[Symbol.iterator]() {
       const subscription = yield* stream;
-      // Don't run pulls directly in the subscribing scope. A consumer spawned
-      // there after subscribing is torn down after its pending pull, and on
-      // Effection 3 awaiting that halted pull fails with `Error("halted")`.
-      // This scope exists from subscription time, so it is torn down later.
-      const pullScope = yield* useChildScope();
-      let inFlight: Task<Pulled<T>> | undefined;
+      const scope = yield* useScope();
+      let inFlight: Operation<Pulled<T>> | undefined;
+      // Make every `next()` after the subscribing scope exits throw. Such a
+      // call would otherwise wait forever, on the resolver of a pull that was
+      // halted or on a pull the exited scope never runs.
+      yield* ensure(() => {
+        inFlight = exited;
+      });
 
       // Don't spawn pulls from the task calling `next()`: halting that call
-      // would halt the source pull with it. `pullScope.run()` returns
-      // synchronously, so `inFlight` is set before a halt can land and orphan
-      // the pull, dropping its item.
-      function pull(): Task<Pulled<T>> {
+      // would halt the source pull with it. Don't wait on the pull task
+      // either: wait on a resolver that only a successful pull settles. A
+      // pull that is halted or fails ends with the subscribing scope, which
+      // halts its waiters. Waiting on the task could instead fail a waiter
+      // with `Error("halted")` during a clean exit, or let it catch a source
+      // error that must fail the scope.
+      function pull(): Operation<Pulled<T>> {
         if (!inFlight) {
-          inFlight = pullScope.run(() => pullWithArrival(subscription));
+          const { operation, resolve } = withResolvers<Pulled<T>>();
+          inFlight = operation;
+          scope.run(function* () {
+            const result = yield* subscription.next();
+            resolve({ result, arrivedAt: performance.now() });
+          });
         }
         return inFlight;
       }
 
-      function* receive(task: Task<Pulled<T>>): Operation<Pulled<T>> {
-        const pulled = yield* task;
+      function* receive(operation: Operation<Pulled<T>>): Operation<Pulled<T>> {
+        const pulled = yield* operation;
         inFlight = undefined;
         return pulled;
       }
@@ -174,8 +157,8 @@ export function batch(
             if (remaining <= 0) {
               break;
             }
-            const task = pull();
-            const outcome = yield* timebox(remaining, () => receive(task));
+            const pending = pull();
+            const outcome = yield* timebox(remaining, () => receive(pending));
             if (outcome.timeout) {
               break;
             }
@@ -211,18 +194,13 @@ function validateOptions(
   return { maxTime, maxSize };
 }
 
-function useChildScope(): Operation<Scope> {
-  return resource(function* (provide) {
-    yield* provide(yield* useScope());
-  });
-}
-
-function* pullWithArrival<T>(
-  subscription: Subscription<T, never>,
-): Operation<Pulled<T>> {
-  const result = yield* subscription.next();
-  return { result, arrivedAt: performance.now() };
-}
+// Keep this a reusable operation, not a generator object: `inFlight` keeps
+// it for every later `next()`, and a generator object only runs once.
+const exited: Operation<never> = {
+  *[Symbol.iterator]() {
+    throw new Error("batch: next() called after the subscribing scope exited");
+  },
+};
 
 function valueOf<T>(pulled: Pulled<T>): T {
   if (pulled.result.done) {

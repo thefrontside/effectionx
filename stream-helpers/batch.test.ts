@@ -206,6 +206,57 @@ describe("batch", () => {
       expect(source.haltedPulls).toBe(1);
     });
 
+    it("throws from every next() called after the subscribing scope exits", function* () {
+      yield* useFakeTime();
+      const source = createTestSource<string>();
+      const handoff = createQueue<
+        Subscription<Readonly<string[]>, never>,
+        never
+      >();
+      const owner = yield* spawn(function* () {
+        const subscription = yield* batch({ maxSize: 2 })(source.stream);
+        handoff.add(subscription);
+        yield* subscription.next();
+      });
+
+      const { value: subscription } = yield* handoff.next();
+      yield* advance(0);
+      expect(source.pulls).toBe(1);
+
+      yield* owner.halt();
+      expect(source.haltedPulls).toBe(1);
+      for (let call = 1; call <= 3; call++) {
+        expect(yield* captureError(subscription.next())).toMatchObject({
+          message: "batch: next() called after the subscribing scope exited",
+        });
+        expect(source.pulls).toBe(1);
+      }
+    });
+
+    it("halts a consumer started before subscribing without failing", function* () {
+      yield* useFakeTime();
+      const source = createTestSource<string>();
+      const handoff = createQueue<
+        Subscription<Readonly<string[]>, never>,
+        never
+      >();
+      const owner = yield* spawn(function* () {
+        yield* spawn(function* () {
+          const { value: subscription } = yield* handoff.next();
+          yield* subscription.next();
+        });
+        handoff.add(yield* batch({ maxSize: 2 })(source.stream));
+        yield* suspend();
+      });
+
+      source.push("A");
+      yield* advance(0);
+      expect(source.pulls).toBe(2);
+
+      yield* owner.halt();
+      expect(source.haltedPulls).toBe(1);
+    });
+
     it("halts the read-ahead source pull when an each() loop breaks", function* () {
       yield* useFakeTime();
       const source = createTestSource<string>();
@@ -276,7 +327,7 @@ describe("batch", () => {
   });
 
   describe("source errors", () => {
-    it("fails next() and the subscribing scope with the source's error", function* () {
+    it("fails the subscribing scope with the source's error even if next() is caught", function* () {
       const source = createTestSource<string>();
       const error = new Error("source failed");
       let siblingHalted = false;
@@ -290,7 +341,7 @@ describe("batch", () => {
             siblingHalted = true;
           }
         });
-        yield* subscription.next();
+        yield* captureError(subscription.next());
       });
 
       source.push("A");
@@ -417,11 +468,8 @@ interface TestSource<T> {
   push(value: T): void;
   fail(error: Error): void;
   close(): void;
-  /** Pulls started on the source subscription. */
   readonly pulls: number;
-  /** Items the source subscription delivered. */
   readonly consumed: number;
-  /** Pulls halted before the source delivered a result. */
   readonly haltedPulls: number;
 }
 
@@ -487,9 +535,7 @@ interface BroadcastSource<T> {
   readonly stream: Stream<T, never>;
   send(value: T): Operation<void>;
   readonly subscriptions: number;
-  /** Pulls started, per source subscription in subscription order. */
   readonly pulls: number[];
-  /** Items delivered, per source subscription in subscription order. */
   readonly delivered: number[];
 }
 

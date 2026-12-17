@@ -129,59 +129,8 @@ function* exampleCombined(source: Stream<number, never>): Operation<void> {
 }
 ```
 
-How `batch` behaves:
-
-- **Idle sources:** the first item of every batch is awaited with no deadline.
-  An idle source never produces an empty batch and never ends the batched
-  stream. `maxTime` only limits how long a batch that has started waits for
-  more items.
-- **Arrival time:** an item arrives when the source subscription's `next()`
-  delivers it, not when a producer enqueued it.
-- **Read-ahead:** when a batch is emitted because `maxTime` elapsed, the source
-  pull waiting for the next item is kept. Its item opens the next batch, and
-  that batch's `maxTime` is measured from the item's arrival, even if you ask
-  for the batch later. If that deadline has already passed, the carried item is
-  emitted immediately as a one-item batch. The batched stream reads at most one
-  item ahead.
-- **Cancellation:** source pulls belong to the scope that subscribed to the
-  batched stream, not to a single `next()` call. Halting a `next()` call (for
-  example, racing it against a timeout) does not halt the source pull; the next
-  call picks it up. Items already collected into the halted call's partial
-  batch are lost.
-- **Cleanup:** when the subscribing scope exits, the in-flight source pull is
-  halted. An item that was read ahead but not yet delivered in a batch is lost.
-- **Source errors:** if the source throws during a pull, including a read-ahead
-  pull that no `next()` call is waiting on, the error fails the scope that
-  subscribed and halts its other child tasks.
-- **One consumer per subscription:** like any Effection subscription, call
-  `next()` again only after the previous call has returned or been halted.
-  Concurrent `next()` calls on the same subscription are not supported. Each
-  subscription to the batched stream (for example, each `each()` loop) gets its
-  own independent batching state.
-- **Unexpected close:** if a source typed `Stream<T, never>` closes anyway,
-  `next()` throws instead of ending the batched stream.
-- **Options:** `maxTime` must be a finite number `>= 0`; with `maxTime: 0`
-  every item is emitted in its own batch. `maxSize` must be an integer `>= 1`.
-  `batch()` throws a `RangeError` for any other value.
-
-#### Changes in 0.9.0
-
-`batch` was rewritten based on `src/batch.ts` from
-[effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/batch.ts)
-(MIT, Copyright (c) 2026 Ivan Kozik). The license notice ships in
-`dist/batch.js`. Behavior that changed:
-
-- An idle source no longer ends the batched stream. Previously, if no item
-  arrived within `maxTime` after a batch that ended on `maxTime`, the pending
-  source pull was halted and the stream returned `done`.
-- `maxTime` is measured from the arrival of the batch's first item, not from
-  the `next()` call.
-- Halting a `next()` call no longer halts or orphans the source pull.
-- A source that closes makes `next()` throw. Previously the last partial batch
-  was emitted and the stream ended.
-- `maxTime: 0` now emits one item per batch. Previously `0` disabled the time
-  limit.
-- Invalid options throw a `RangeError` when `batch()` is called.
+`batch` is adapted from `src/batch.ts` in Ivan Kozik's
+[effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/batch.ts).
 
 ### Valve
 

@@ -22,7 +22,7 @@
   },
   "files": ["dist"],
   "peerDependencies": {
-    "effection": "^3 || ^4"
+    "effection": "^3.6.1 || ^4"
   },
   "dependencies": {
     "@effectionx/signals": "workspace:*",

@@ -182,6 +182,7 @@ describe("@effectionx/ws", () => {
   it("isolates a failing handler and reports it to onError", function* () {
     let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
     let errors: unknown[] = [];
+    let reported = withResolvers<void>();
     let first = true;
     yield* spawn(() =>
       serve(
@@ -193,13 +194,20 @@ describe("@effectionx/ws", () => {
           }
           yield* echo(connection);
         },
-        { onError: (error) => errors.push(error) },
+        {
+          onError: (error) => {
+            errors.push(error);
+            reported.resolve();
+          },
+        },
       ),
     );
 
     let failed = yield* useClient(portOf(server));
     let { close } = yield* collect(failed);
     expect(close.code).toEqual(1000);
+    // The client can see the close before the server reports the failure.
+    yield* reported.operation;
     expect(errors).toEqual([new Error("boom")]);
 
     let healthy = yield* useClient(portOf(server));
@@ -207,6 +215,7 @@ describe("@effectionx/ws", () => {
     yield* healthy.send("still serving");
     let next = yield* subscription.next();
     expect(String((next.value as WsMessage).data)).toEqual("still serving");
+    expect(errors).toEqual([new Error("boom")]);
   });
 
   it("fails with the connection error when the client handshake fails", function* () {
@@ -690,22 +699,30 @@ describe("@effectionx/ws", () => {
   });
 
   it("forward drops items past highWaterMark in drop mode", function* () {
-    let { client, done } = yield* forwardToPausedClient("drop");
-    yield* done;
-    client.socket.resume();
+    let client = yield* forwardWithBufferedAmount("drop", [
+      [0, "below"],
+      [HIGH_WATER_MARK, "at"],
+      [HIGH_WATER_MARK + 1, "above"],
+      [0, "recovered"],
+    ]);
     let subscription = yield* client;
-    let first = yield* subscription.next();
-    expect(((first.value as WsMessage).data as Buffer).length).toEqual(BIG);
-    let second = yield* subscription.next();
-    expect(String((second.value as WsMessage).data)).toEqual("end");
+    let received: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      let next = yield* subscription.next();
+      received.push(String((next.value as WsMessage).data));
+    }
+    expect(received).toEqual(["below", "at", "recovered", "end"]);
   });
 
   it("forward closes the peer with 1013 past highWaterMark in close mode", function* () {
-    let { client, done } = yield* forwardToPausedClient("close");
-    yield* done;
-    client.socket.resume();
+    let client = yield* forwardWithBufferedAmount("close", [
+      [0, "below"],
+      [HIGH_WATER_MARK, "at"],
+      [HIGH_WATER_MARK + 1, "above"],
+      [0, "after"],
+    ]);
     let { messages, close } = yield* collect(client);
-    expect(messages.map((m) => (m.data as Buffer).length)).toEqual([BIG]);
+    expect(messages.map((m) => String(m.data))).toEqual(["below", "at"]);
     expect(close.code).toEqual(1013);
   });
 
@@ -792,7 +809,7 @@ function useSilentListener(): Operation<{
   });
 }
 
-const BIG = 8 << 20;
+const HIGH_WATER_MARK = 10;
 
 // The `close` listener `ws` adds to server-side sockets for client tracking.
 const SERVER_OWN = { close: 1 };
@@ -828,45 +845,44 @@ function listenersOf(socket: WebSocket): Record<string, number> {
   return counts;
 }
 
-// A finite source whose first item cannot drain to a paused peer, so every
-// later item meets a bufferedAmount above highWaterMark.
-function* forwardToPausedClient(
+// Forwards `items` over a real connection whose `bufferedAmount` reads as the
+// amount paired with each item at the moment forward() takes it, so the
+// threshold check does not depend on how much the OS lets a socket buffer.
+function* forwardWithBufferedAmount(
   mode: "drop" | "close",
-): Operation<{ client: WsConnection; done: Operation<void> }> {
+  items: [bufferedAmount: number, payload: string][],
+): Operation<WsConnection> {
   let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
-  let paused = withResolvers<void>();
-  let done = withResolvers<void>();
-  let items: (Buffer | string)[] = [
-    Buffer.alloc(BIG),
-    "dropped-1",
-    "dropped-2",
-  ];
-  let source: Stream<Buffer | string, void> = {
+  let bufferedAmount = 0;
+  let source: Stream<string, void> = {
     *[Symbol.iterator]() {
       let queue = [...items];
       return {
-        *next(): Operation<IteratorResult<Buffer | string, void>> {
-          let value = queue.shift();
-          return value === undefined
-            ? { done: true, value: undefined }
-            : { done: false, value };
+        *next(): Operation<IteratorResult<string, void>> {
+          let item = queue.shift();
+          if (item === undefined) {
+            return { done: true, value: undefined };
+          }
+          bufferedAmount = item[0];
+          return { done: false, value: item[1] };
         },
       };
     },
   };
   yield* spawn(() =>
     serve(server, function* (connection) {
-      yield* paused.operation;
-      yield* forward(source, connection, { mode, highWaterMark: 1 });
+      let adapted: WsConnection = Object.create(connection, {
+        bufferedAmount: { get: () => bufferedAmount },
+      });
+      yield* forward(source, adapted, {
+        mode,
+        highWaterMark: HIGH_WATER_MARK,
+      });
       if (mode === "drop") {
         connection.socket.send("end");
       }
-      done.resolve();
       yield* suspend();
     }),
   );
-  let client = yield* useClient(portOf(server));
-  client.socket.pause();
-  paused.resolve();
-  return { client, done: done.operation };
+  return yield* useClient(portOf(server));
 }

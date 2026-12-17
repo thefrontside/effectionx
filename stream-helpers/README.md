@@ -86,49 +86,51 @@ function* example(stream: Stream<number, unknown>) {
 
 ### Batch
 
-The `batch` helper is useful when you want to convert individual items passing
-through the stream into arrays of items. The batches can be created either by
-specifying a maximum time or a maximum size. If both are specified, the batch
-will be created when either condition is met.
+The `batch` helper groups items from a source stream that never closes
+(`Stream<T, never>`) into arrays. A batch is emitted when it holds `maxSize`
+items or when `maxTime` milliseconds have passed since its first item arrived,
+whichever comes first. At least one of the two options is required.
 
 ```typescript
 import { batch } from "@effectionx/stream-helpers";
-import { each } from "effection";
+import { each, type Operation, type Stream } from "effection";
 
 // Example: Batch by size
-function* exampleBySize(stream: Stream<number, unknown>) {
-  const byThree = batch({ maxSize: 3});
+function* exampleBySize(source: Stream<number, never>): Operation<void> {
+  const byThree = batch({ maxSize: 3 });
 
-  for (const items of yield* each(byThree(stream))) {
-    console.log(batch); // [1, 2, 3], [4, 5, 6], ...
+  for (const items of yield* each(byThree(source))) {
+    console.log(items); // [1, 2, 3], [4, 5, 6], ...
     yield* each.next();
   }
-};
+}
 
 // Example: Batch by time
-function* exampleByTime(stream: Stream<number, unknown>) {
-  const stream = batch({ maxTime: 1000 })(sourceStream);
+function* exampleByTime(source: Stream<number, never>): Operation<void> {
+  const batched = batch({ maxTime: 1000 })(source);
 
-  for (const batch of yield* each(stream)) {
-    console.log(batch); // Items received within 1 second
+  for (const items of yield* each(batched)) {
+    console.log(items); // Items that arrived within 1s of the batch's first item
     yield* each.next();
   }
-});
+}
 
 // Example: Combined batching
-function* exampleCombined(stream: Stream<number, unknown>) {
-
+function* exampleCombined(source: Stream<number, never>): Operation<void> {
   const batched = batch({
     maxSize: 5,
     maxTime: 1000,
   });
 
-  for (const batch of yield* each(batched(stream))) {
-    console.log(batch); // Up to 5 items within 1 second
+  for (const items of yield* each(batched(source))) {
+    console.log(items); // Up to 5 items, at most 1s after the first
     yield* each.next();
   }
-});
+}
 ```
+
+`batch` is adapted from `src/batch.ts` in Ivan Kozik's
+[effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/batch.ts).
 
 ### Valve
 

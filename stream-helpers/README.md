@@ -132,6 +132,31 @@ function* exampleCombined(source: Stream<number, never>): Operation<void> {
 `batch` is adapted from `src/batch.ts` in Ivan Kozik's
 [effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/batch.ts).
 
+### Adjustable Interval
+
+The `adjustableInterval` helper creates a stream of ticks, like Effection's
+`interval()`, whose `delay` can be changed while it runs. Waiting
+subscriptions are retimed on the next microtask, using the last delay assigned.
+
+```typescript
+import { adjustableInterval } from "@effectionx/stream-helpers";
+import { each, type Operation } from "effection";
+
+function* poll(check: () => Operation<boolean>): Operation<void> {
+  const ticks = adjustableInterval(1000);
+
+  for (const _ of yield* each(ticks)) {
+    const busy = yield* check();
+    ticks.delay = busy ? 100 : 5000; // poll fast while busy, back off when idle
+    yield* each.next();
+  }
+}
+```
+
+`adjustableInterval` is adapted from `src/adjustable_interval.ts` in Ivan
+Kozik's
+[effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/adjustable_interval.ts).
+
 ### Valve
 
 Allows to apply backpressure to the source stream to prevent overwhelming the

@@ -1,0 +1,41 @@
+{
+  "name": "@effectionx/ws",
+  "description": "Scope-bound servers, connections, heartbeats and forwarding for the Node ws library",
+  "version": "0.1.0",
+  "keywords": ["io", "streams"],
+  "type": "module",
+  "main": "./dist/mod.js",
+  "types": "./dist/mod.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/mod.d.ts",
+      "development": "./mod.ts",
+      "import": "./dist/mod.js",
+      "default": "./dist/mod.js"
+    }
+  },
+  "files": ["dist"],
+  "peerDependencies": {
+    "effection": "^3.6.1 || ^4",
+    "ws": "^8"
+  },
+  "dependencies": {
+    "@effectionx/node": "workspace:*",
+    "@types/ws": "^8"
+  },
+  "license": "MIT",
+  "author": "engineering@frontside.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thefrontside/effectionx.git"
+  },
+  "bugs": {
+    "url": "https://github.com/thefrontside/effectionx/issues"
+  },
+  "sideEffects": false,
+  "devDependencies": {
+    "@effectionx/vitest": "workspace:*",
+    "effection": "^4",
+    "ws": "^8"
+  }
+}

@@ -455,6 +455,25 @@ importers:
         specifier: ^4
         version: 4.1.0
 
+  ws:
+    dependencies:
+      '@effectionx/node':
+        specifier: workspace:*
+        version: link:../node
+      '@types/ws':
+        specifier: ^8
+        version: 8.18.1
+    devDependencies:
+      '@effectionx/vitest':
+        specifier: workspace:*
+        version: link:../vitest
+      effection:
+        specifier: ^4
+        version: 4.1.0
+      ws:
+        specifier: ^8
+        version: 8.19.0
+
 packages:
 
   '@babel/code-frame@7.28.6':

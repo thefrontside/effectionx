@@ -24,6 +24,7 @@
     { "path": "inline" },
     { "path": "jsonl-store" },
     { "path": "middleware" },
+    { "path": "nats" },
     { "path": "node" },
     { "path": "process" },
     { "path": "raf" },

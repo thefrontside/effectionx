@@ -63,11 +63,20 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Install nats-server
+        id: nats-server
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          GOBIN="$RUNNER_TEMP/nats-server" go install github.com/nats-io/nats-server/v2@v2.11.4
+          echo "bin=$RUNNER_TEMP/nats-server/nats-server" >> "$GITHUB_OUTPUT"
+
       - name: Run tests bdd
         run: pnpm test:node
 
       - name: Run tests
         run: pnpm test
+        env:
+          NATS_SERVER_BIN: ${{ steps.nats-server.outputs.bin }}
 
       - name: Run peer dependency matrix tests
         run: pnpm test:matrix

@@ -157,6 +157,34 @@ function* poll(check: () => Operation<boolean>): Operation<void> {
 Kozik's
 [effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/adjustable_interval.ts).
 
+### Merge
+
+The `merge` helper combines a record of named streams into one stream of
+`{ key, value }` items, where checking `key` narrows the type of `value`. It
+closes once every source has closed, and fails if any source fails.
+
+```typescript
+import { merge } from "@effectionx/stream-helpers";
+import { each, type Operation, type Stream } from "effection";
+
+function* report(
+  progress: Stream<number, void>,
+  logs: Stream<string, void>,
+): Operation<void> {
+  for (const item of yield* each(merge({ progress, logs }))) {
+    if (item.key === "progress") {
+      console.log(`${item.value.toFixed(0)}%`); // value: number
+    } else {
+      console.log(item.value); // value: string
+    }
+    yield* each.next();
+  }
+}
+```
+
+`merge` is adapted from `src/merge.ts` in Ivan Kozik's
+[effectiony](https://github.com/ludios/effectiony/blob/d29fe223f5d6e22d7b495e1cefa14f51df9442ae/src/merge.ts).
+
 ### Valve
 
 Allows to apply backpressure to the source stream to prevent overwhelming the

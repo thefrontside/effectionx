@@ -1,5 +1,6 @@
 export * from "./adjustable-interval.ts";
 export * from "./batch.ts";
+export * from "./merge.ts";
 export * from "./valve.ts";
 export * from "./map.ts";
 export * from "./filter.ts";

@@ -52,6 +52,11 @@ export interface WsClose {
  * There is no close method: the socket is closed when the owning scope exits.
  * Only one subscription is supported, because the connection owns a single
  * message buffer that starts filling as soon as the resource initializes.
+ *
+ * That buffer has no limit: every message the peer sends is kept until it is
+ * read, as are messages a server socket receives before it is claimed. `ws`
+ * `maxPayload` bounds a single message, not how many are kept, so a handler
+ * that stops reading lets one peer grow the process's memory.
  */
 export interface WsConnection extends Stream<WsMessage, WsClose> {
   /** The underlying `ws` socket. */
@@ -87,7 +92,10 @@ export interface ConnectionOptions {
   closeCode?: number;
   /** Close reason sent when the owning scope exits. Default `"resource released"`. */
   closeReason?: string;
-  /** Milliseconds to wait for the close handshake before `terminate()`. Default `3000`. */
+  /**
+   * Milliseconds to wait for the close handshake before `terminate()`.
+   * Default `3000`, at most `2147483647`.
+   */
   closeTimeout?: number;
 }
 
@@ -139,7 +147,7 @@ export interface WsServerOptions extends Omit<ServerOptions, "clientTracking"> {
    * Milliseconds, counted from the moment clients are told to close, after
    * which every client still connected is terminated. Applies to all clients
    * together and overrides each connection's longer `closeTimeout` during
-   * shutdown. Default `3000`.
+   * shutdown. Default `3000`, at most `2147483647`.
    */
   shutdownTimeout?: number;
   /** Close code sent to open clients on teardown. Default `1001`. */
@@ -151,9 +159,11 @@ export interface WsServerOptions extends Omit<ServerOptions, "clientTracking"> {
 /** Options for {@link forward}. */
 export interface ForwardOptions<T> {
   /**
-   * Convert a stream item into wire data. Default: the item itself. The
-   * encoded type picks the frame type: a `string` is sent as a text frame,
-   * anything else (`Buffer`, `ArrayBuffer`, typed array) as a binary frame.
+   * Convert a stream item into wire data. Default: the item itself. `ws`
+   * picks the frame type from the encoded value: a `string` is sent as a
+   * text frame, and so is a `number`, which `ws` converts with `toString()`
+   * (`42` arrives as the text `"42"`). Anything else (`Buffer`,
+   * `ArrayBuffer`, typed array) is sent as a binary frame.
    */
   encode?: (item: T) => SendData;
   /**
@@ -192,8 +202,10 @@ export interface ServeOptions {
 /** Options for {@link heartbeat}. */
 export interface HeartbeatOptions {
   /**
-   * Milliseconds between pings. A peer that sends no pong during a full
-   * period is terminated. Default `30000`.
+   * Milliseconds allowed for each ping to be written, and then for its pong
+   * to arrive. A peer is terminated if a ping is not written within one
+   * period or no pong arrives within one period after the write. Default
+   * `30000`, at most `2147483647`.
    */
   period?: number;
 }
@@ -227,6 +239,34 @@ function assertCloseFrame(name: string, code: number, reason: string): void {
   );
 }
 
+// Don't relax this bound: Node runs a timer with a longer delay after 1 ms,
+// so an oversized timeout would expire almost at once.
+const MAX_DELAY = 2_147_483_647;
+
+function assertDelay(name: string, delay: number, allowZero: boolean): void {
+  assert(
+    Number.isFinite(delay) && (allowZero ? delay >= 0 : delay > 0),
+    `${name} must be a ${allowZero ? "non-negative" : "positive"} number of milliseconds (got ${delay})`,
+  );
+  assert(
+    delay <= MAX_DELAY,
+    `${name} must be at most ${MAX_DELAY} milliseconds, the longest delay a Node timer supports (got ${delay})`,
+  );
+}
+
+function normalizeConnectionOptions(
+  options: ConnectionOptions = {},
+): Required<ConnectionOptions> {
+  let {
+    closeCode = 1000,
+    closeReason = "resource released",
+    closeTimeout = 3_000,
+  } = options;
+  assertCloseFrame("close", closeCode, closeReason);
+  assertDelay("closeTimeout", closeTimeout, true);
+  return { closeCode, closeReason, closeTimeout };
+}
+
 // Teardown must not throw before the socket is closed, so a frame `ws`
 // rejects falls back to `terminate()`.
 function closeOrTerminate(
@@ -246,37 +286,50 @@ interface Held {
   messages: WsMessage[];
   close?: WsClose;
   error?: Error;
+  /** Detach the hold and forget the record. Idempotent. */
   release(): void;
 }
 
 const held = new WeakMap<WebSocket, Held>();
 
+/** How {@link serve} ends admission on the server whose accept loop it owns. */
+const stopAccepting = new WeakMap<WebSocketServer, () => void>();
+
 // Installed synchronously on `connection`, so the socket is never without an
 // `error` listener and frames that arrive before it is claimed keep their order.
-function hold(socket: WebSocket, onRelease: (record: Held) => void): Held {
+function hold(socket: WebSocket, unclaimed: Set<Held>): Held {
+  let owner: Set<Held> | undefined = unclaimed;
   let onMessage = (data: RawData, isBinary: boolean) => {
     record.messages.push({ data, isBinary });
   };
   let onError = (error: Error) => {
     record.error ??= error;
   };
+  // Let go at `close`, after which `ws` emits nothing: the record `held`
+  // keeps for a late claim must not pin the server through `unclaimed`.
   let onClose = (code: number, reason: Buffer) => {
     record.close = { code, reason };
+    detach();
+  };
+  let detach = () => {
+    socket.off("message", onMessage);
+    socket.off("error", onError);
+    socket.off("close", onClose);
+    owner?.delete(record);
+    owner = undefined;
   };
   let record: Held = {
     messages: [],
     release() {
-      socket.off("message", onMessage);
-      socket.off("error", onError);
-      socket.off("close", onClose);
+      detach();
       held.delete(socket);
-      onRelease(record);
     },
   };
   socket.on("message", onMessage);
   socket.on("error", onError);
   socket.on("close", onClose);
   held.set(socket, record);
+  unclaimed.add(record);
   return record;
 }
 
@@ -372,16 +425,8 @@ export function useConnection(
   socket: WebSocket,
   options: ConnectionOptions = {},
 ): Operation<WsConnection> {
-  let {
-    closeCode = 1000,
-    closeReason = "resource released",
-    closeTimeout = 3_000,
-  } = options;
-  assertCloseFrame("close", closeCode, closeReason);
-  assert(
-    Number.isFinite(closeTimeout) && closeTimeout >= 0,
-    `closeTimeout must be a non-negative number of milliseconds (got ${closeTimeout})`,
-  );
+  let { closeCode, closeReason, closeTimeout } =
+    normalizeConnectionOptions(options);
   return resource(function* (provide) {
     let events = emitter(socket);
     let messages = createQueue<WsMessage, WsClose>();
@@ -486,30 +531,32 @@ export function useConnection(
 }
 
 /**
- * Ping the peer every `period` milliseconds and `terminate()` it when a full
- * period passes without a pong, following the algorithm in the `ws` README.
- * Run it alongside the read loop:
+ * Ping the peer once per `period` and `terminate()` it when it stops
+ * answering, adapting the algorithm in the `ws` README. Each ping gets one
+ * period to be written out, so a peer that stops reading while frames are
+ * queued is caught too, and then one full period after the write for its
+ * pong. A pong that arrives before the write completes counts. Run it
+ * alongside the read loop:
  *
  * ```ts
  * yield* spawn(() => heartbeat(connection, { period: 30_000 }));
  * ```
  *
  * Termination reaches the read loop as a stream close with code 1006. It
- * returns as soon as the socket closes, without waiting out the period.
+ * returns as soon as the socket closes, including while a ping is being
+ * written, without waiting out the period.
  *
  * @param connection - the connection to monitor
  * @param options - ping period
- * @returns an operation that runs until the socket closes or misses a pong
+ * @returns an operation that runs until the socket closes or the peer is
+ *   terminated
  */
 export function heartbeat(
   connection: WsConnection,
   options: HeartbeatOptions = {},
 ): Operation<void> {
   let { period = 30_000 } = options;
-  assert(
-    Number.isFinite(period) && period > 0,
-    `heartbeat period must be a positive number of milliseconds (got ${period})`,
-  );
+  assertDelay("heartbeat period", period, false);
   return call(function* () {
     let socket = connection.socket;
     let events = emitter(socket);
@@ -517,30 +564,36 @@ export function heartbeat(
     let onPong = () => {
       alive = true;
     };
+    let elapsed = call(function* () {
+      yield* sleep(period);
+      return "elapsed" as const;
+    });
+    let closed = call(function* () {
+      yield* once(events, "close");
+      return "closed" as const;
+    });
+    let ping = call(function* () {
+      try {
+        yield* connection.ping();
+        return "written" as const;
+      } catch {
+        // The socket died mid-ping; its connection resource reports that.
+        return "failed" as const;
+      }
+    });
     socket.on("pong", onPong);
     try {
       while (socket.readyState === WebSocket.OPEN) {
         alive = false;
-        try {
-          yield* connection.ping();
-        } catch {
-          // The socket died mid-ping; its connection resource reports that.
+        let write = yield* race([ping, elapsed, closed]);
+        if (write === "elapsed") {
+          socket.terminate();
           return;
         }
-        if (socket.readyState !== WebSocket.OPEN) {
+        if (write !== "written" || socket.readyState !== WebSocket.OPEN) {
           return;
         }
-        let closed = yield* race([
-          call(function* () {
-            yield* sleep(period);
-            return false;
-          }),
-          call(function* () {
-            yield* once(events, "close");
-            return true;
-          }),
-        ]);
-        if (closed) {
+        if ((yield* race([elapsed, closed])) === "closed") {
           return;
         }
         if (!alive) {
@@ -617,6 +670,17 @@ export function forward<T>(
  * {@link WsServer.closeClients}, so on whole-server shutdown clients see the
  * server's `shutdownCode`.
  *
+ * `serve()` is the server's only accept loop, so when it unwinds, even if
+ * halted while the server's scope lives on, the server stops accepting: a
+ * server on its own `port` stops listening, `ws` stops handling upgrades
+ * from an external `server`, and `handleUpgrade` answers 503. Connected
+ * clients are closed with `shutdownCode` as above. To serve again, create a
+ * new server.
+ *
+ * `connection` options are validated and copied when `serve()` is called,
+ * so invalid values throw here rather than failing each client, and later
+ * changes to the object have no effect.
+ *
  * Each handler runs in an isolated root task so its failure cannot reach
  * the server scope; halting `serve()` still halts it and waits for its
  * cleanup. Context values set around `serve()` are not visible to the
@@ -635,7 +699,8 @@ export function serve(
   ) => Operation<void>,
   options: ServeOptions = {},
 ): Operation<never> {
-  let { connection: connectionOptions, onError = () => {} } = options;
+  let { onError = () => {} } = options;
+  let connectionOptions = normalizeConnectionOptions(options.connection);
   return call(function* (): Operation<never> {
     let accept = yield* server;
     try {
@@ -707,6 +772,9 @@ export function serve(
         yield* claimed.operation;
       }
     } finally {
+      // The accept stream allows one subscription, so a client admitted
+      // after this loop is gone would wait in the queue with no owner.
+      stopAccepting.get(server.webSocketServer)?.();
       // Child tasks are destroyed after this body unwinds, so this is the
       // only point where the server's shutdown code can reach clients before
       // each connection closes with its own `closeCode`.
@@ -726,7 +794,8 @@ export function serve(
  * within `shutdownTimeout`, and waits for the server's `close` event.
  * Each accepted socket's messages, close and `error` are held from the moment
  * of acceptance until {@link useConnection} claims it. A server
- * `error` after startup fails the owning scope.
+ * `error` after startup fails the owning scope. When {@link serve} unwinds,
+ * the server stops accepting before its scope exits.
  *
  * With an external `server` or `noServer`, `ws` never closes your HTTP
  * server; own it as a separate resource created before this one.
@@ -758,12 +827,12 @@ export function useWebSocketServer(
     (serverOptions as ServerOptions).clientTracking !== false,
     "clientTracking must stay enabled: shutdown enumerates wss.clients",
   );
-  assert(
-    Number.isFinite(shutdownTimeout) && shutdownTimeout >= 0,
-    `shutdownTimeout must be a non-negative number of milliseconds (got ${shutdownTimeout})`,
-  );
+  assertDelay("shutdownTimeout", shutdownTimeout, true);
   return resource(function* (provide) {
-    let wss = new WebSocketServer(serverOptions);
+    // Keep this after the spread: an explicit `clientTracking: undefined`
+    // overrides the `ws` default and leaves `wss.clients` undefined, so
+    // shutdown would throw before closing the server.
+    let wss = new WebSocketServer({ ...serverOptions, clientTracking: true });
     let events = emitter(wss);
     let pending = createQueue<WsConnectionRequest, never>();
     let closed = withResolvers<void>();
@@ -771,9 +840,21 @@ export function useWebSocketServer(
     let unclaimed = new Set<Held>();
     let deadlines = new Set<ReturnType<typeof setTimeout>>();
     let covered = new WeakSet<WebSocket>();
+    let accepting = true;
     let onConnection = (socket: WebSocket, request: IncomingMessage) => {
-      unclaimed.add(hold(socket, (record) => unclaimed.delete(record)));
+      hold(socket, unclaimed);
       pending.add({ socket, request });
+    };
+    // Detaching and closing happen in one synchronous step, and `ws`
+    // rejects upgrades that complete after close(), so no client can be
+    // accepted unseen. Existing clients are left to `closeClients`.
+    let stopAcceptingClients = () => {
+      if (!accepting) {
+        return;
+      }
+      accepting = false;
+      wss.off("connection", onConnection);
+      wss.close();
     };
     let onClose = () => closed.resolve();
     // Each call bounds only the clients it saw, so a client accepted after
@@ -813,13 +894,9 @@ export function useWebSocketServer(
             yield* watcher.halt();
           } catch {}
         }
-        // Detaching and closing happen in one synchronous step, and `ws`
-        // rejects upgrades that complete after close(), so no client can be
-        // accepted unseen.
-        wss.off("connection", onConnection);
+        stopAcceptingClients();
         // Covers sockets accepted but never handed to a connection task.
         closeClients();
-        wss.close();
         yield* closed.operation;
         // The server's `close` can precede its clients' (an owned HTTP server
         // does not count upgraded sockets); the deadline bounds this wait.
@@ -851,11 +928,13 @@ export function useWebSocketServer(
       "a WsServer has one accept buffer and supports a single accept loop",
     );
 
-    yield* provide({
+    let server: WsServer = {
       webSocketServer: wss,
       address: () => wss.address(),
       closeClients,
       [Symbol.iterator]: stream[Symbol.iterator],
-    });
+    };
+    stopAccepting.set(wss, stopAcceptingClients);
+    yield* provide(server);
   });
 }

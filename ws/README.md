@@ -32,15 +32,19 @@ await main(function* () {
   errors such as `EADDRINUSE`, and yields a stream of accepted sockets.
 - `serve(server, handler)` runs `handler` in its own task per client. A
   failing handler closes only its client and is reported to `onError`.
-  Halting `serve()` halts every handler and waits for its cleanup. Each
-  handler runs in an isolated root task, so it does not see context values
-  set around `serve()`; pass what it needs through the handler's closure.
+  Halting `serve()` halts every handler and waits for its cleanup, and stops
+  the server accepting new clients, since a server has only one accept loop.
+  Each handler runs in an isolated root task, so it does not see context
+  values set around `serve()`; pass what it needs through the handler's
+  closure.
 - `useConnection(socket)` wraps a server-side or client-side socket as a
   stream of `{ data, isBinary }` messages with a `send()` that waits for the
   write to finish. Client sockets are awaited until open, and the handshake
-  error is thrown if it fails.
+  error is thrown if it fails. Inbound messages are buffered without limit
+  until read, so a handler should keep reading its connection.
 - `heartbeat(connection, { period })` pings the peer and terminates it if a
-  full period passes without a pong.
+  ping cannot be written within a period, or no pong arrives within a period
+  of the write.
 - `forward(source, connection, { mode })` sends a stream to a peer. Forward a
   shared Signal or Channel from each client task to broadcast.
 

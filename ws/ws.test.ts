@@ -4,10 +4,13 @@ import { describe, it } from "@effectionx/vitest";
 import {
   type Operation,
   type Stream,
+  type Subscription,
+  call,
   createContext,
   createSignal,
   each,
   ensure,
+  race,
   resource,
   scoped,
   spawn,
@@ -20,6 +23,7 @@ import { WebSocket } from "ws";
 import {
   type WsClose,
   type WsConnection,
+  type WsConnectionRequest,
   type WsMessage,
   type WsServer,
   forward,
@@ -145,38 +149,19 @@ describe("@effectionx/ws", () => {
     expect(close.code).toEqual(1001);
   });
 
-  it("terminates peers that ignore the close handshake after the timeout", function* () {
-    let port = withResolvers<number>();
-    let connected = withResolvers<WebSocket>();
-    let serverTask = yield* spawn(function* () {
-      let server = yield* useWebSocketServer({
-        port: 0,
-        host: "127.0.0.1",
-        shutdownTimeout: 10,
-      });
-      port.resolve(portOf(server));
-      // Each connection waits out its own closeTimeout before the server
-      // sweep runs, so both bounds apply to a peer that never answers.
-      yield* serve(
-        server,
-        function* (connection) {
-          connected.resolve(connection.socket);
-          yield* suspend();
-        },
-        { connection: { closeTimeout: 10 } },
-      );
+  it("terminates a peer that ignores the close handshake after closeTimeout, with the server still up", function* () {
+    let server = yield* useWebSocketServer({
+      port: 0,
+      host: "127.0.0.1",
+      // Far beyond the test timeout: only closeTimeout can end the close wait.
+      shutdownTimeout: 600_000,
     });
-
-    // A raw socket whose close frame never gets answered: pausing the client
-    // stops it from reading the server's close frame.
-    let raw = new WebSocket(`ws://127.0.0.1:${yield* port.operation}`);
-    yield* useConnection(raw);
-    let serverSide = yield* connected.operation;
-    raw.pause();
-
-    yield* serverTask.halt();
-    expect(serverSide.readyState).toEqual(WebSocket.CLOSED);
-    raw.resume();
+    let accept = yield* server;
+    let socket = yield* connectPaused(server, accept);
+    yield* scoped(function* () {
+      yield* useConnection(socket, { closeTimeout: 10 });
+    });
+    expect(socket.readyState).toEqual(WebSocket.CLOSED);
   });
 
   it("isolates a failing handler and reports it to onError", function* () {
@@ -241,7 +226,7 @@ describe("@effectionx/ws", () => {
     expect(raw.listenerCount("open")).toEqual(0);
   });
 
-  it("fails startup with EADDRINUSE and does not leak the server", function* () {
+  it("fails startup with EADDRINUSE", function* () {
     let first = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
     let error: unknown;
     try {
@@ -319,14 +304,17 @@ describe("@effectionx/ws", () => {
     yield* finished.operation;
   });
 
-  it("heartbeat terminates a peer that never pongs and keeps a responsive one", function* () {
+  it("heartbeat terminates a peer that never pongs and keeps pinging a responsive one", function* () {
     let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
     let closes: number[] = [];
     let silentClosed = withResolvers<void>();
     yield* spawn(() =>
       serve(server, function* (connection, request) {
         let silent = request.url === "/silent";
-        let beat = yield* spawn(() => heartbeat(connection, { period: 20 }));
+        // The responsive peer's longer period leaves its pong a wide margin
+        // on a loaded runner.
+        let period = silent ? 20 : 100;
+        let beat = yield* spawn(() => heartbeat(connection, { period }));
         if (silent) {
           let { close } = yield* collect(connection);
           closes.push(close.code);
@@ -347,7 +335,92 @@ describe("@effectionx/ws", () => {
     expect(closes).toEqual([1006]);
     let { close } = yield* collect(silent);
     expect(close.code).toEqual(1006);
+    // Any second ping follows a full period that ended with a pong.
+    expect(yield* receivePings(responsive.socket, 2)).toEqual(2);
     expect(responsive.readyState).toEqual(WebSocket.OPEN);
+  });
+
+  it("heartbeat terminates a peer whose ping is not written within a period", function* () {
+    let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
+    let stopped = withResolvers<number>();
+    yield* spawn(() =>
+      serve(server, function* (connection) {
+        // Stands in for a ping queued behind frames a peer stopped reading.
+        let stalled: WsConnection = Object.create(connection, {
+          ping: { value: () => suspend() },
+        });
+        yield* heartbeat(stalled, { period: 20 });
+        stopped.resolve(connection.socket.listenerCount("pong"));
+      }),
+    );
+    let client = yield* useClient(portOf(server));
+    let { close } = yield* collect(client);
+    expect(close.code).toEqual(1006);
+    expect(yield* stopped.operation).toEqual(0);
+  });
+
+  it("heartbeat returns when the socket closes while a ping is being written", function* () {
+    let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
+    let pinging = withResolvers<void>();
+    let stopped = withResolvers<number>();
+    yield* spawn(() =>
+      serve(server, function* (connection) {
+        let stalled: WsConnection = Object.create(connection, {
+          ping: {
+            value: () =>
+              call(function* () {
+                pinging.resolve();
+                yield* suspend();
+              }),
+          },
+        });
+        // Far beyond the test timeout: only the close can end the heartbeat.
+        yield* heartbeat(stalled, { period: 600_000 });
+        stopped.resolve(connection.socket.listenerCount("pong"));
+      }),
+    );
+    yield* scoped(function* () {
+      yield* useClient(portOf(server));
+      yield* pinging.operation;
+    });
+    expect(yield* stopped.operation).toEqual(0);
+  });
+
+  it("heartbeat counts a pong that arrives before the ping write completes", function* () {
+    let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
+    let thirdPing = withResolvers<void>();
+    yield* spawn(() =>
+      serve(server, function* (connection) {
+        let pings = 0;
+        let early: WsConnection = Object.create(connection, {
+          ping: {
+            value: () =>
+              call(function* () {
+                pings++;
+                if (pings === 3) {
+                  thirdPing.resolve();
+                }
+                connection.socket.emit("pong", Buffer.alloc(0));
+                yield* connection.ping();
+              }),
+          },
+        });
+        yield* heartbeat(early, { period: 20 });
+      }),
+    );
+    // Never answers pings, so only the early pongs keep it connected.
+    let client = yield* useClient(portOf(server), false);
+    let outcome = yield* race([
+      call(function* () {
+        yield* thirdPing.operation;
+        return "pinged three times";
+      }),
+      call(function* () {
+        let { close } = yield* collect(client);
+        return `closed with ${close.code}`;
+      }),
+    ]);
+    expect(outcome).toEqual("pinged three times");
   });
 
   it("reports a real socket error to onError, closes that client and keeps serving", function* () {
@@ -520,39 +593,51 @@ describe("@effectionx/ws", () => {
     expect(yield* seen.operation).toEqual("default");
   });
 
-  it("closeClients bounds only the clients it covered and gives later clients their own deadline", function* () {
+  it("closeClients' deadline leaves clients accepted after the call open", function* () {
     let server = yield* useWebSocketServer({
       port: 0,
       host: "127.0.0.1",
-      shutdownTimeout: 300,
+      shutdownTimeout: SHUTDOWN_DEADLINE,
     });
     let accept = yield* server;
-    let early = new WebSocket(`ws://127.0.0.1:${portOf(server)}`);
-    yield* useConnection(early);
-    early.pause();
-    let earlySide = (yield* accept.next()).value.socket;
+    let early = yield* connectPaused(server, accept);
+    let first = closeClientsWithManualDeadline(server);
+    let late = yield* connectPaused(server, accept);
+    expect([early.readyState, late.readyState]).toEqual([
+      WebSocket.CLOSING,
+      WebSocket.OPEN,
+    ]);
 
-    server.closeClients();
+    first.fire();
+    yield* closeOf(early);
+    expect(late.readyState).toEqual(WebSocket.OPEN);
+  });
 
-    let late = new WebSocket(`ws://127.0.0.1:${portOf(server)}`);
-    yield* useConnection(late);
-    late.pause();
-    let lateSide = (yield* accept.next()).value.socket;
-    // The late client must be tracked while the early deadline is pending.
-    expect(earlySide.readyState).toEqual(WebSocket.CLOSING);
+  it("overlapping closeClients calls keep each client's original deadline", function* () {
+    let server = yield* useWebSocketServer({
+      port: 0,
+      host: "127.0.0.1",
+      shutdownTimeout: SHUTDOWN_DEADLINE,
+    });
+    let accept = yield* server;
+    let early = yield* connectPaused(server, accept);
+    let first = closeClientsWithManualDeadline(server);
+    let late = yield* connectPaused(server, accept);
+    let second = closeClientsWithManualDeadline(server);
+    expect({
+      firstCleared: first.cleared,
+      states: [early.readyState, late.readyState],
+    }).toEqual({
+      firstCleared: false,
+      states: [WebSocket.CLOSING, WebSocket.CLOSING],
+    });
 
-    if (earlySide.readyState !== WebSocket.CLOSED) {
-      yield* closeOf(earlySide);
-    }
-    expect(lateSide.readyState).toEqual(WebSocket.OPEN);
+    first.fire();
+    yield* closeOf(early);
+    expect(late.readyState).toEqual(WebSocket.CLOSING);
 
-    server.closeClients();
-    if (lateSide.readyState !== WebSocket.CLOSED) {
-      yield* closeOf(lateSide);
-    }
-    expect(lateSide.readyState).toEqual(WebSocket.CLOSED);
-    early.resume();
-    late.resume();
+    second.fire();
+    yield* closeOf(late);
   });
 
   it("holds frames and the close that arrive before a socket is claimed", function* () {
@@ -564,10 +649,11 @@ describe("@effectionx/ws", () => {
       yield* client.send(Buffer.from([1, 2]));
       yield* client.send("three");
     });
-    // The client's close handshake completed, so the server has read every
-    // frame and the close before the accept loop looks at the socket.
     let { value } = yield* accept.next();
     let socket = value.socket;
+    yield* closeOf(socket);
+    // The hold lets go at close, before anything claims the socket.
+    expect(listenersOf(socket)).toEqual(SERVER_OWN);
     let result = yield* scoped(function* () {
       return yield* collect(yield* useConnection(socket));
     });
@@ -767,6 +853,99 @@ describe("@effectionx/ws", () => {
       useConnection({} as WebSocket, { closeTimeout: Number.NaN }),
     ).toThrow(/closeTimeout/);
   });
+
+  it("rejects timer delays longer than a Node timer supports", function* () {
+    let tooLong = 2_147_483_648;
+    expect(() =>
+      useConnection({} as WebSocket, { closeTimeout: tooLong }),
+    ).toThrow(/closeTimeout must be at most 2147483647 milliseconds/);
+    expect(() =>
+      useWebSocketServer({ port: 0, shutdownTimeout: tooLong }),
+    ).toThrow(/shutdownTimeout must be at most 2147483647 milliseconds/);
+    expect(() => heartbeat({} as WsConnection, { period: tooLong })).toThrow(
+      /heartbeat period must be at most 2147483647 milliseconds/,
+    );
+    expect(() =>
+      serve({} as WsServer, function* () {}, {
+        connection: { closeTimeout: tooLong },
+      }),
+    ).toThrow(/closeTimeout must be at most 2147483647 milliseconds/);
+
+    let longest = 2_147_483_647;
+    useConnection({} as WebSocket, { closeTimeout: longest });
+    useWebSocketServer({ port: 0, shutdownTimeout: longest });
+    heartbeat({} as WsConnection, { period: longest });
+  });
+
+  it("rejects invalid connection options when serve() is called", function* () {
+    let server = {} as WsServer;
+    expect(() =>
+      serve(server, function* () {}, { connection: { closeCode: 1005 } }),
+    ).toThrow(/closeCode/);
+    expect(() =>
+      serve(server, function* () {}, {
+        connection: { closeReason: "x".repeat(124) },
+      }),
+    ).toThrow(/closeReason/);
+    expect(() =>
+      serve(server, function* () {}, { connection: { closeTimeout: -1 } }),
+    ).toThrow(/closeTimeout/);
+  });
+
+  it("closes clients with the connection options serve() was called with", function* () {
+    let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
+    let connection = { closeCode: 4000, closeReason: "done" };
+    let serving = serve(server, function* () {}, { connection });
+    connection.closeCode = 1005;
+    connection.closeReason = "changed";
+    yield* spawn(() => serving);
+
+    let { close } = yield* collect(yield* useClient(portOf(server)));
+    expect([close.code, close.reason.toString()]).toEqual([4000, "done"]);
+  });
+
+  it("keeps client tracking on when clientTracking is passed as undefined", function* () {
+    let port = withResolvers<number>();
+    let accepted = withResolvers<void>();
+    let serverTask = yield* spawn(function* () {
+      let server = yield* useWebSocketServer({
+        port: 0,
+        host: "127.0.0.1",
+        clientTracking: undefined,
+      } as never);
+      port.resolve(portOf(server));
+      let accept = yield* server;
+      yield* accept.next();
+      accepted.resolve();
+      yield* suspend();
+    });
+
+    let client = yield* useClient(yield* port.operation);
+    yield* accepted.operation;
+    yield* serverTask.halt();
+    let { close } = yield* collect(client);
+    expect(close.code).toEqual(1001);
+  });
+
+  it("stops accepting clients once serve() unwinds, even while the server scope lives on", function* () {
+    let server = yield* useWebSocketServer({ port: 0, host: "127.0.0.1" });
+    let port = portOf(server);
+    let wrapped: WsServer = Object.create(server);
+    let serving = yield* spawn(() => serve(wrapped, echo));
+    let client = yield* useClient(port);
+
+    yield* serving.halt();
+    let { close } = yield* collect(client);
+    expect(close.code).toEqual(1001);
+
+    let error: unknown;
+    try {
+      yield* scoped(() => useClient(port));
+    } catch (e) {
+      error = e;
+    }
+    expect((error as NodeJS.ErrnoException).code).toEqual("ECONNREFUSED");
+  });
 });
 
 function* closedPort(): Operation<number> {
@@ -783,15 +962,24 @@ function useSilentListener(): Operation<{
 }> {
   return resource(function* (provide) {
     let server = createServer();
+    let sockets = new Set<Socket>();
     let connected = withResolvers<void>();
     let listening = withResolvers<void>();
     let closed = withResolvers<void>();
-    let onConnection = () => connected.resolve();
+    let onConnection = (socket: Socket) => {
+      sockets.add(socket);
+      connected.resolve();
+    };
     let onListening = () => listening.resolve();
     server.on("connection", onConnection);
     server.on("listening", onListening);
     yield* ensure(function* () {
       try {
+        // Destroy first: `close()` does not call back while an accepted
+        // connection is still open.
+        for (let socket of sockets) {
+          socket.destroy();
+        }
         server.close(() => closed.resolve());
         yield* closed.operation;
       } finally {
@@ -815,19 +1003,117 @@ const HIGH_WATER_MARK = 10;
 const SERVER_OWN = { close: 1 };
 
 function closeOf(socket: WebSocket): Operation<void> {
-  return resource(function* (provide) {
+  return scoped(function* () {
+    if (socket.readyState === WebSocket.CLOSED) {
+      return;
+    }
     let closed = withResolvers<void>();
     let onClose = () => closed.resolve();
     socket.on("close", onClose);
     yield* ensure(() => {
       socket.off("close", onClose);
     });
-    if (socket.readyState === WebSocket.CLOSED) {
-      closed.resolve();
-    }
     yield* closed.operation;
-    yield* provide();
   });
+}
+
+function receivePings(socket: WebSocket, count: number): Operation<number> {
+  return scoped(function* () {
+    if (socket.readyState === WebSocket.CLOSED) {
+      return 0;
+    }
+    let received = 0;
+    let done = withResolvers<number>();
+    let onPing = () => {
+      received++;
+      if (received === count) {
+        done.resolve(received);
+      }
+    };
+    let onClose = () => done.resolve(received);
+    socket.on("ping", onPing);
+    socket.on("close", onClose);
+    yield* ensure(() => {
+      socket.off("ping", onPing);
+      socket.off("close", onClose);
+    });
+    return yield* done.operation;
+  });
+}
+
+// Connects a client that stops reading, so it never answers a close frame,
+// and returns the server's side of it. The client resumes when the calling
+// scope exits.
+function* connectPaused(
+  server: WsServer,
+  accept: Subscription<WsConnectionRequest, never>,
+): Operation<WebSocket> {
+  let raw = new WebSocket(`ws://127.0.0.1:${portOf(server)}`);
+  yield* useConnection(raw);
+  raw.pause();
+  yield* ensure(() => {
+    raw.resume();
+  });
+  return (yield* accept.next()).value.socket;
+}
+
+// Unique, so that no other timer is mistaken for a shutdown deadline.
+const SHUTDOWN_DEADLINE = 654_321;
+
+interface ManualDeadline {
+  readonly cleared: boolean;
+  fire(): void;
+}
+
+const manualDeadlines = new WeakSet<object>();
+const clearedDeadlines = new WeakSet<object>();
+
+// Calls `server.closeClients()` with its `SHUTDOWN_DEADLINE` timer captured
+// instead of scheduled, so the test decides when that deadline passes. The
+// timer globals are swapped only for the synchronous call.
+function closeClientsWithManualDeadline(server: WsServer): ManualDeadline {
+  let realSetTimeout = globalThis.setTimeout;
+  let realClearTimeout = globalThis.clearTimeout;
+  let scheduled: ManualDeadline | undefined;
+  globalThis.setTimeout = ((
+    callback: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (delay !== SHUTDOWN_DEADLINE) {
+      return realSetTimeout(callback, delay, ...args);
+    }
+    let deadline: ManualDeadline = {
+      get cleared() {
+        return clearedDeadlines.has(deadline);
+      },
+      fire() {
+        if (!clearedDeadlines.has(deadline)) {
+          callback(...args);
+        }
+      },
+    };
+    manualDeadlines.add(deadline);
+    scheduled = deadline;
+    return deadline;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: object) => {
+    if (handle && manualDeadlines.has(handle)) {
+      clearedDeadlines.add(handle);
+    } else {
+      realClearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+    }
+  }) as typeof clearTimeout;
+  try {
+    server.closeClients();
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+  if (!scheduled) {
+    throw new Error("closeClients() scheduled no shutdown deadline");
+  }
+  return scheduled;
 }
 
 function rawSocketOf(socket: WebSocket): Socket {

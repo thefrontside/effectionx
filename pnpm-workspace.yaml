@@ -28,5 +28,6 @@ packages:
   - "watch"
   - "websocket"
   - "worker"
+  - "ws"
 
 resolvePeersFromWorkspaceRoot: false
